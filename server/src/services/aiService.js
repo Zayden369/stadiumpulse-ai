@@ -33,6 +33,87 @@ function unavailable(language) {
   );
 }
 
+function unavailableResponse(language, sources = ["stadiumZones"], notes = []) {
+  return {
+    type: "unknown",
+    text: unavailable(language),
+    grounding: buildGrounding(sources, notes)
+  };
+}
+
+function routePreferences(context, role) {
+  const accessibilityMode = Boolean(context.accessibilityMode || role === "Accessibility Support User");
+
+  return {
+    accessibilityMode,
+    lowCrowdPreference: Boolean(context.lowCrowdPreference || role === "Accessibility Support User")
+  };
+}
+
+function shouldHandleAsRoute(intent, role, data, message) {
+  if (intent.nearestRestroomRequested || intent.accessibilityRouteRequested) return true;
+  if (intent.routeRequested && !intent.afterMatchTransportRequested) return true;
+
+  return role === "Accessibility Support User" && Boolean(extractDestination(message, data));
+}
+
+function inferAnnouncementAudience(role) {
+  if (role === "Volunteer") return "volunteers";
+  if (role === "Venue Staff") return "staff";
+  if (role === "Accessibility Support User") return "accessibility";
+  return "fans";
+}
+
+function inferAnnouncementZone(message, data) {
+  return extractDestination(message, data) ?? summarizeCrowdIssues(data).highRiskZones[0] ?? "Gate B";
+}
+
+async function buildNavigationResponse(context, message, role, language, intent) {
+  const nearest = intent.nearestRestroomRequested ? nearestFacility("restroom", context.userLocation ?? "Gate A", context.data) : undefined;
+  const destination = nearest?.zone.name ?? extractDestination(message, context.data);
+
+  if (!destination) {
+    return unavailableResponse(language, ["stadiumZones"], ["No matching destination was found in the mock zone list."]);
+  }
+
+  const preferences = routePreferences(context, role);
+  const routeContext = {
+    ...context,
+    message,
+    destination,
+    ...preferences
+  };
+  const routeResult = recommendRoutes(
+    {
+      from: context.userLocation ?? "Gate A",
+      destination,
+      ...preferences
+    },
+    context.data
+  );
+
+  if (!routeResult.available) {
+    return {
+      type: "unknown",
+      text: translateText(`${rolePrefix(role)}: ${routeResult.reason} Please confirm with the nearest staffed help point.`, language),
+      routes: [],
+      grounding: buildGrounding(["stadiumZones", "accessibilityRoutes"], [
+        `Route unavailable from ${context.userLocation ?? "Gate A"} to ${destination}`
+      ])
+    };
+  }
+
+  return {
+    type: "navigation",
+    text: await generateRouteExplanation(routeContext),
+    routes: routeResult.routes,
+    grounding: buildGrounding(["stadiumZones", "accessibilityRoutes"], [
+      `Route from ${context.userLocation ?? "Gate A"} to ${destination}`,
+      preferences.accessibilityMode ? "Accessibility preference applied." : "Standard route preference applied."
+    ])
+  };
+}
+
 async function callRealAI(kind, context, fallback) {
   if (getAiMode() !== "REAL_AI" || !process.env.AI_API_KEY) {
     return fallback();
@@ -138,8 +219,15 @@ export async function generateAnnouncement(context) {
     const audience = context.audience ?? "fans";
     const zone = context.zoneName ?? "Gate B";
     const tone = audience === "staff" ? "Operational" : "Clear fan-facing";
+    const requestedMessage = sanitizeInput(context.message ?? "");
+    const metric = context.data?.crowdMetrics?.find((item) => item.zoneName === zone);
+    const looksLikeInstruction = /\b(announce|announcement|generate|draft)\b/i.test(requestedMessage);
+    const generatedMessage = metric
+      ? `${zone} is currently ${metric.crowdPercentage}% crowded with an estimated ${metric.waitTimeMinutes} minute wait. ${metric.recommendedAction} Please follow staff directions and signage.`
+      : `Please follow staff directions near ${zone} and use the recommended lower-crowd route where signed.`;
+
     return translateText(
-      `${tone} announcement for ${zone}: ${sanitizeInput(context.message ?? "Please follow staff directions and use the recommended lower-crowd route.")}`,
+      `${tone} announcement for ${zone}: ${looksLikeInstruction || !requestedMessage ? generatedMessage : requestedMessage}`,
       context.language
     );
   };
@@ -196,6 +284,25 @@ export async function generateAssistantResponse(context) {
   }
 
   if (intent.operationsAllowed) {
+    if (intent.announcementRequested) {
+      const announcement = await generateAnnouncement({
+        ...context,
+        audience: inferAnnouncementAudience(role),
+        zoneName: inferAnnouncementZone(message, context.data),
+        message
+      });
+
+      return {
+        type: "announcement",
+        text: announcement,
+        announcement,
+        grounding: buildGrounding(["announcements", "stadiumZones", "crowdMetrics"], [
+          `Role context: ${role}`,
+          "Announcement text is generated from the requested zone and mock crowd context."
+        ])
+      };
+    }
+
     const text = await generateOperationalSummary({ ...context, message });
     return {
       type: "operations",
@@ -230,43 +337,8 @@ export async function generateAssistantResponse(context) {
     };
   }
 
-  const shouldPrioritizeRoute =
-    intent.nearestRestroomRequested ||
-    intent.accessibilityRouteRequested ||
-    role === "Accessibility Support User" ||
-    (intent.routeRequested && !intent.afterMatchTransportRequested);
-
-  if (shouldPrioritizeRoute) {
-    const nearest = intent.nearestRestroomRequested ? nearestFacility("restroom", context.userLocation ?? "Gate A", context.data) : undefined;
-    const destination = nearest?.zone.name ?? extractDestination(message, context.data);
-    if (!destination) {
-      return { type: "unknown", text: unavailable(language), grounding: buildGrounding(["stadiumZones"]) };
-    }
-
-    const routeContext = {
-      ...context,
-      message,
-      destination,
-      accessibilityMode: context.accessibilityMode || role === "Accessibility Support User",
-      lowCrowdPreference: context.lowCrowdPreference || role === "Accessibility Support User"
-    };
-    const routeResult = recommendRoutes(
-      {
-        from: context.userLocation ?? "Gate A",
-        destination,
-        accessibilityMode: routeContext.accessibilityMode,
-        lowCrowdPreference: routeContext.lowCrowdPreference
-      },
-      context.data
-    );
-    const text = await generateRouteExplanation(routeContext);
-
-    return {
-      type: "navigation",
-      text,
-      routes: routeResult.routes,
-      grounding: buildGrounding(["stadiumZones", "accessibilityRoutes"], [`Route from ${context.userLocation ?? "Gate A"} to ${destination}`])
-    };
+  if (shouldHandleAsRoute(intent, role, context.data, message)) {
+    return buildNavigationResponse(context, message, role, language, intent);
   }
 
   if (intent.transportRequested) {
@@ -288,36 +360,6 @@ export async function generateAssistantResponse(context) {
       ),
       transport: best,
       grounding: buildGrounding(["transportOptions"], ["Transport recommendation ranks crowd, accessibility, status, and emissions."])
-    };
-  }
-
-  if (intent.routeRequested) {
-    const destination = extractDestination(message, context.data);
-    if (!destination) {
-      return { type: "unknown", text: unavailable(language), grounding: buildGrounding(["stadiumZones"]) };
-    }
-
-    const text = await generateRouteExplanation({
-      ...context,
-      message,
-      destination,
-      accessibilityMode: context.accessibilityMode || role === "Accessibility Support User",
-      lowCrowdPreference: context.lowCrowdPreference || role === "Accessibility Support User"
-    });
-
-    return {
-      type: "navigation",
-      text,
-      routes: recommendRoutes(
-        {
-          from: context.userLocation ?? "Gate A",
-          destination,
-          accessibilityMode: context.accessibilityMode || role === "Accessibility Support User",
-          lowCrowdPreference: context.lowCrowdPreference || role === "Accessibility Support User"
-        },
-        context.data
-      ).routes,
-      grounding: buildGrounding(["stadiumZones", "accessibilityRoutes"])
     };
   }
 

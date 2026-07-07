@@ -22,7 +22,9 @@ async function request(path, options = {}) {
       ...options
     });
   } catch {
-    throw new Error("Network request failed. Check that the StadiumPulse API server is running.");
+    throw new Error(
+      "Network request failed. Locally, check that the StadiumPulse API server is running. On Netlify, verify the /api redirects and functions deployment."
+    );
   }
 
   const data = await response.json().catch(() => ({}));
